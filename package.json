@@ -46,6 +46,6 @@
   },
   "overrides": {
     "@modelcontextprotocol/client": "2.3.0",
-    "cross-spawn": "7.1.1"
+    "cross-spawn": "7.1.0"
   }
 }

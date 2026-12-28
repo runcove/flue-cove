@@ -44,6 +44,13 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 /** Retries of an exec refused with 429 before it gives up. */
 const RATE_LIMIT_RETRIES = 7;
 
+/**
+ * How long after its deadline the driver kills a command's process group. Cove
+ * then has marked the command as timed out, and only waits for the output to
+ * close, which background commands keep open.
+ */
+const KILL_AFTER_DEADLINE_MS = 250;
+
 /** The part of `CoveClient` the driver uses. */
 export interface CoveExecClient {
   vms: Pick<CoveClient["vms"], "exec" | "execWithSecrets">;
@@ -129,27 +136,33 @@ export const RESERVED_PREFIX = "__FLUE_COVE_E_";
  * Cove's own timeout stops at most the launcher (the direct child, or the
  * process group the command was started in, which setsid leaves) and an
  * aborted request kills nothing; the group kill is what makes `timeoutMs` and
- * abort actually stop the command.
+ * abort actually stop the command. For a timeout it comes from the driver's
+ * own clock: Cove answers only once nobody holds the command's output open,
+ * or after some seconds, and a background command would run on until then.
  * `$1` = inner script, `$2` = pid file, `$3` = user script, `$4` = the names
- * of the user's environment variables (INNER re-exports them).
+ * of the user's environment variables (INNER re-exports them), `$5` = not
+ * empty when INNER shall write {@link startLine} to stderr as the command
+ * begins. That starts the driver's clock: a request can take long to get
+ * there, and Cove on a Mac first wakes a paused VM.
  */
 const LAUNCH =
   "if command -v bash >/dev/null 2>&1; then s=bash; else s=sh; fi; " +
-  'if setsid -w true 2>/dev/null; then exec setsid -w "$s" -c "$1" "$s" "$2" "$3" g "$4"; ' +
-  'else exec "$s" -c "$1" "$s" "$2" "$3" p "$4"; fi';
+  'if setsid -w true 2>/dev/null; then exec setsid -w "$s" -c "$1" "$s" "$2" "$3" g "$4" "$5"; ' +
+  'else exec "$s" -c "$1" "$s" "$2" "$3" p "$4" "$5"; fi';
 export const INNER =
-  "__flue_cove_pidfile=$1; __flue_cove_cmd=$2; __flue_cove_mode=$3; __flue_cove_names=$4; shift 4; " +
+  "__flue_cove_pidfile=$1; __flue_cove_cmd=$2; __flue_cove_mode=$3; __flue_cove_names=$4; __flue_cove_say=$5; set --; " +
   "{ __flue_cove_st=$(sed 's/^.*) //' /proc/$$/stat | cut -d' ' -f20); " +
   'echo "$__flue_cove_mode $$ $__flue_cove_st" > "$__flue_cove_pidfile"; } 2>/dev/null; ' +
   'if [ -e "$__flue_cove_pidfile.kill" ]; then ' +
   'rm -f -- "$__flue_cove_pidfile" "$__flue_cove_pidfile.kill"; exit 125; fi; ' +
   "trap 'rm -f -- \"$__flue_cove_pidfile\"' EXIT; " +
+  '[ -z "$__flue_cove_say" ] || echo "$__flue_cove_pidfile started" >&2; ' +
   // The user's variables arrive under reserved names so they cannot touch the
   // launcher or this script (PATH, BASH_ENV, IFS ...); only now, just before
   // the command, do they take their real names.
   `for __flue_cove_n in $__flue_cove_names; do ` +
   `eval "export $__flue_cove_n=\\"\\$${RESERVED_PREFIX}$__flue_cove_n\\"; unset ${RESERVED_PREFIX}$__flue_cove_n"; done; ` +
-  "unset __flue_cove_n __flue_cove_names; " +
+  "unset __flue_cove_n __flue_cove_names __flue_cove_say; " +
   'eval "$__flue_cove_cmd"';
 /**
  * Kill what pid file `$1` records, then drop the file.
@@ -341,9 +354,23 @@ export function clientSendsExecEnv(client: object, sdk: object = coveSdk): boole
   return typeof ctor === "function" && client instanceof ctor && sdkSendsExecEnv(sdk);
 }
 
-/** The argv that launches `script` under {@link LAUNCH}, recording its pid in `pidFile`. */
-function launchArgv(script: string, pidFile: string, envNames: string[] = []): string[] {
-  return ["sh", "-c", LAUNCH, "sh", INNER, pidFile, script, envNames.join(" ")];
+/**
+ * The argv that launches `script` under {@link LAUNCH}, recording its pid in
+ * `pidFile`. `saysStart`: it writes {@link startLine} to stderr first.
+ */
+function launchArgv(
+  script: string,
+  pidFile: string,
+  envNames: string[] = [],
+  saysStart = false,
+): string[] {
+  const say = saysStart ? "y" : "";
+  return ["sh", "-c", LAUNCH, "sh", INNER, pidFile, script, envNames.join(" "), say];
+}
+
+/** What INNER says on stderr as the command begins; the pid file's name is random. */
+function startLine(pidFile: string): string {
+  return `${pidFile} started\n`;
 }
 
 interface RunResult {
@@ -421,7 +448,12 @@ export class CoveSandboxDriver implements SandboxDriver {
     }
     const pidFile = newPidFile();
     return this.#execStreaming(
-      launchArgv(script, pidFile, sent === undefined ? [] : Object.keys(sent)),
+      launchArgv(
+        script,
+        pidFile,
+        sent === undefined ? [] : Object.keys(sent),
+        options.timeoutMs !== undefined,
+      ),
       pidFile,
       options,
       sent,
@@ -437,6 +469,44 @@ export class CoveSandboxDriver implements SandboxDriver {
     const timeoutSecs = timeoutSecsFor(options.timeoutMs);
     let stdout = "";
     let stderr = "";
+    // The launcher gives the command a process group of its own, which Cove's
+    // own kill doesn't have to reach, so the whole group is killed from here:
+    // by this clock, or when Cove's answer comes first. Once only, because a
+    // second kill would find no pid file and leave its marker behind.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killed: Promise<void> | undefined;
+    const kill = (): Promise<void> => {
+      killed ??= this.#killGroup(pidFile);
+      return killed;
+    };
+    // Stderr is held back until the start line is in it, which isn't passed on.
+    const line = startLine(pidFile);
+    let held: string | undefined = timeoutSecs === undefined ? undefined : "";
+    const addStderr = (data: string): void => {
+      if (data === "") return;
+      stderr += data;
+      this.#emit(data, "stderr");
+    };
+    const takeStderr = (data: string): void => {
+      if (held === undefined || timeoutSecs === undefined) {
+        addStderr(data);
+        return;
+      }
+      held += data;
+      const at = held.indexOf(line);
+      if (at < 0) return;
+      const rest = held.slice(0, at) + held.slice(at + line.length);
+      held = undefined;
+      const delay = timeoutSecs * 1000 + KILL_AFTER_DEADLINE_MS;
+      timer = setTimeout(() => void kill(), Math.min(delay, MAX_TIMER_MS));
+      addStderr(rest);
+    };
+    // The timeout(1) convention is a result with exit code 124.
+    const timedOut = async (secs: number): Promise<ShellResult> => {
+      await kill();
+      const note = `command timed out after ${secs}s (Cove exec timeout)`;
+      return { stdout, stderr: withNote(stderr, note), exitCode: 124 };
+    };
     try {
       const stream = this.#stream(
         {
@@ -456,33 +526,32 @@ export class CoveSandboxDriver implements SandboxDriver {
         options.signal,
       );
       for await (const ev of stream) {
+        if (ev.kind !== "stdout" && ev.kind !== "stderr" && held !== undefined) {
+          addStderr(held); // the command never began
+          held = undefined;
+        }
         switch (ev.kind) {
           case "stdout":
             stdout += ev.data;
             this.#emit(ev.data, "stdout");
             break;
           case "stderr":
-            stderr += ev.data;
-            this.#emit(ev.data, "stderr");
+            takeStderr(ev.data);
             break;
           case "exit":
+            // Cove ends a command it stopped at `timeout_secs` with exit code
+            // 124 and `timedOut`; a command may also exit 124 by itself. After
+            // our kill the launcher's own exit code can come first.
+            if (timeoutSecs !== undefined && (ev.timedOut === true || killed !== undefined)) {
+              return await timedOut(timeoutSecs);
+            }
             return { stdout, stderr, exitCode: ev.code };
           case "paused":
             throw died("exec");
           case "error":
-            // Cove reports an expired timeout_secs as an error event and kills
-            // only the direct child; the timeout(1) convention
-            // is a result with exit code 124, and the group kill stops the rest.
+            // An older Cove reports an expired timeout_secs as an error event.
             if (timeoutSecs !== undefined && /command timed out/i.test(ev.error)) {
-              await this.#killGroup(pidFile);
-              return {
-                stdout,
-                stderr: withNote(
-                  stderr,
-                  `command timed out after ${timeoutSecs}s (Cove exec timeout)`,
-                ),
-                exitCode: 124,
-              };
+              return await timedOut(timeoutSecs);
             }
             throw new Error(`Cove exec on ${this.#vm} failed: ${ev.error}`);
         }
@@ -490,6 +559,8 @@ export class CoveSandboxDriver implements SandboxDriver {
       throw new Error(`Cove exec on ${this.#vm} ended without an exit status`);
     } catch (err) {
       throw this.#execFailure(err, pidFile, options.signal);
+    } finally {
+      clearTimeout(timer);
     }
   }
 

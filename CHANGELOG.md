@@ -6,6 +6,23 @@ All notable changes to `flue-cove`. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Changed
+
+- **The package's publish workflow builds the package from the release tag's own checkout.** The build job installs from `package-lock.json` alone (`npm ci --ignore-scripts`) in a Node image pinned by digest (no toolchain download), and packs the tarball; a second job, the only one with `id-token: write`, publishes that exact file (its sha256 checked) to npm with a provenance statement. Every action is pinned by commit sha.
+- **The adapter accepts `@runcove/sdk` 0.7.x as well as 0.5.x and 0.6.x.** Its dependency range is now `>=0.5.0 <0.8.0`, so a project can install it next to the 0.7.1 SDK without a second copy.
+
+### Fixed
+
+- **An `exec` that hits its `timeoutMs` on a current Cove server says so again.** Since `cove-server` ends such a command with exit code 124, not an error, the adapter returned 124 without its `[flue-cove]` note and didn't kill what the command had started in the background. Both work again, on older servers too. The kill now comes right after the deadline, not only once the server has answered.
+
+### Security
+
+- **The Flue integration and its repo-agent example no longer resolve a `cross-spawn` with a Windows batch-file command injection advisory.** `cross-spawn` goes from 7.0.6 to 7.1.0 in both lockfiles.
+- **The Flue integration and its repo-agent example no longer resolve a `ws` that lets a peer exhaust memory with unbounded automatic pong responses.** `ws` goes from 8.22.0 to 8.23.1 in both lockfiles.
+- **The Flue repo-agent example no longer resolves a `vite` with a dev-server advisory.** `vite` goes from 8.3.3 to 8.3.7, with `rolldown` and `postcss` following.
+
 ## [0.4.0] - 2026-11-25
 
 ### Changed

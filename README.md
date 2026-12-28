@@ -274,13 +274,20 @@ These were measured against a Cove server built after 0.33.2 that includes the f
   `set -o pipefail` work), otherwise under `sh`.
 - **No streaming in Flue's contract.** `exec` resolves with the collected
   output; use `onOutput` to show it live.
-- **Timeouts.** Cove ends an expired `timeout_secs` with an error event
-  (`guest agent error: command timed out after <n>s`), not an exit code. The
-  adapter turns that into `exitCode: 124` with a `[flue-cove]` note on stderr,
-  the `timeout(1)` convention. Cove kills only the command's direct child;
-  anything it started in the background lives on. The adapter therefore runs
-  each command as the leader of its own process group (`setsid`, when the
-  guest has it) and kills the whole group on a timeout.
+- **Timeouts.** Cove ends a command that runs past `timeout_secs` with exit
+  code 124, marked as timed out; an older server sends an error event
+  (`guest agent error: command timed out after <n>s`) instead. The adapter
+  returns `exitCode: 124` with a `[flue-cove]` note on stderr for both, the
+  `timeout(1)` convention. It runs each command as the leader of its own
+  process group (`setsid`, when the guest has it) and kills the whole group a
+  quarter of a second after the deadline, by its own clock, so nothing the
+  command started in the background lives on. It doesn't wait for Cove's
+  answer, which can come seconds later while something holds the output open.
+  The clock starts when the command does, not with the request, which can
+  take a while to get there.
+  The kill is a request too: on a slow connection, what the command left in
+  the background can run on until that request arrives, and the result comes
+  after it.
 - **Abort.** Aborting the request does not stop the command in the guest; Cove
   lets it run to completion. The adapter forwards `signal` (which closes the
   stream) and then kills the command's process group with a second exec. Flue

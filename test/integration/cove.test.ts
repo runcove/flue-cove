@@ -135,13 +135,15 @@ describe("Cove integration", {
     const big = new Uint8Array(randomBytes(3 * 1024 * 1024 + 17));
     await sandbox.writeFile("big.bin", big);
     assert.deepEqual(await sandbox.readFileBuffer("big.bin"), big);
-    const st = await sandbox.stat("big.bin");
+    const { mtime, ...st } = await sandbox.stat("big.bin");
     assert.deepEqual(st, {
       isFile: true,
       isDirectory: false,
       isSymbolicLink: false,
       size: big.length,
     });
+    // Left out by a server that predates `Last-Modified` on files.
+    assert.ok(mtime === undefined || mtime instanceof Date);
     const sum = (await sandbox.exec("sha256sum big.bin | awk '{print $1}'")).stdout.trim();
     const { createHash } = await import("node:crypto");
     assert.equal(sum, createHash("sha256").update(big).digest("hex"));

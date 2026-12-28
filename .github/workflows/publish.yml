@@ -1,11 +1,15 @@
 name: Publish
 
-# Publishes a release of this repository to npm, as the file the release carries: nothing
-# is built here. Before anything reaches the registry, .github/scripts/verify-release.sh
-# checks that the release's sha256.sum is signed by the Cove release key and names its
-# source release, that the tarball matches its line in sha256.sum, and that the tarball is
-# this package at the release's version. npm trusts this workflow through trusted publishing
-# (OIDC), so no npm token is stored, and the package gets a provenance statement.
+# Builds this package from the release tag's own checkout and publishes it to npm, with a
+# provenance statement. Two jobs: "build" checks out the tag, installs from package-lock.json
+# alone (npm ci --ignore-scripts), builds and packs the tarball, and records its sha256;
+# "publish" has no checkout and no build tools beyond node: it downloads that one tarball,
+# checks the sha256 the build job recorded, and publishes exactly that file. Only the publish
+# job holds the OIDC token permission, which npm trusted publishing (OIDC) exchanges for a short-lived
+# upload credential, so no npm token is stored; the provenance names this workflow, the
+# tag and its commit. Every action is pinned by commit sha; node, and the npm it bundles, come
+# from a node image pinned by digest that the build and publish jobs run in (no setup-node, no
+# toolchain download); JSON is read with node, not jq, so nothing beyond the image is needed.
 #
 # Runs when a release is published, or by hand for an existing release:
 #   gh workflow run publish.yml --ref vX.Y.Z -f tag=vX.Y.Z
@@ -29,26 +33,31 @@ concurrency:
   group: publish-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
+env:
+  # Node 24.23.0 bundles npm 11.21.3 (trusted publishing needs npm 11.5.1 or later); the job
+  # container image is pinned by digest, and the build and publish jobs check the version they got.
+  NODE_VERSION: 24.23.0
+  NPM_VERSION: 11.21.3
+  PACKAGE_NAME: "@runcove/flue"
+  ASSET: flue.tgz
+
 jobs:
-  publish:
-    name: Verify and publish to npm
+  build:
+    name: Build from the release tag
     runs-on: ubuntu-24.04
-    environment: npm
+    container:
+      # Node 24.23.0 (bundles npm 11.21.3) on Debian bookworm, with git and ca-certificates;
+      # pinned by the multi-arch index digest, so no toolchain is downloaded at build time.
+      image: node:24.23.0-bookworm@sha256:cc20f01f0ea153efb1ec65804424f45637920784bba93874171d228c386fcb5f # node:24.23.0-bookworm
+    defaults:
+      run:
+        shell: bash # a container job defaults to sh; the scripts below use bash
+    timeout-minutes: 15
     permissions:
-      contents: read # the checkout and the release download
-      id-token: write # trusted publishing: the OIDC token npm exchanges for a short-lived upload credential
-    env:
-      # The public half of the Cove release minisign key, the key `just publish` signs every
-      # release's sha256.sum with. Rotating it means changing it here and in every other
-      # public package repository's workflow.
-      MINISIGN_PUBKEY: RWTqA4R40UFRpbNGc8ZQiOg8HEXsVDqQgkMume81uaGP4hfF7LHcoUlF
-      # minisign 0.12 from github.com/jedisct1/minisign releases, checked by this sha256.
-      MINISIGN_VERSION: "0.12"
-      MINISIGN_SHA256: 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
-      # Trusted publishing needs npm 11.5.1 or later.
-      NPM_VERSION: 11.21.0
-      PACKAGE_NAME: "@runcove/flue"
-      ASSET: cove-flue.tgz
+      contents: read # the checkout
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - name: Resolve the release tag
         id: tag
@@ -70,67 +79,105 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      # Only for .github/scripts/verify-release.sh: nothing from the checkout is built.
       - name: Check out the release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
           persist-credentials: false
 
-      - name: Download the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.tag.outputs.tag }}
+      - name: Check the toolchain
         run: |
-          mkdir -p "$RUNNER_TEMP/release"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release" \
-            --pattern "$ASSET" --pattern sha256.sum --pattern sha256.sum.minisig
-
-      - name: Install minisign
-        run: |
-          mkdir -p "$RUNNER_TEMP/minisign" "$RUNNER_TEMP/bin"
-          cd "$RUNNER_TEMP/minisign"
-          curl -fsSL -o minisign.tar.gz \
-            "https://github.com/jedisct1/minisign/releases/download/${MINISIGN_VERSION}/minisign-${MINISIGN_VERSION}-linux.tar.gz"
-          echo "${MINISIGN_SHA256}  minisign.tar.gz" | sha256sum --strict -c -
-          tar -xzf minisign.tar.gz minisign-linux/x86_64/minisign
-          install -m 0755 minisign-linux/x86_64/minisign "$RUNNER_TEMP/bin/minisign"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-
-      - name: Verify the release
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          bash .github/scripts/verify-release.sh --dir "$RUNNER_TEMP/release" --tag "$TAG" \
-            --asset "$ASSET" --registry npm --name "$PACKAGE_NAME" --pubkey "$MINISIGN_PUBKEY"
-
-      - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      # An exact npm version, with no install scripts: the publishing client itself.
-      - name: Install npm
-        run: | # zizmor: ignore[adhoc-packages]
-          npm install -g --ignore-scripts "npm@${NPM_VERSION}"
+          test "$(node --version)" = "v${NODE_VERSION}"
           test "$(npm --version)" = "$NPM_VERSION"
+
+      # Everything installed comes from package-lock.json, and no install script runs.
+      - name: Install from the lockfile
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      # The package is the one this workflow publishes, at the tag's version: checked here,
+      # on the checkout, and again by npm's own dry run in the publish job.
+      - name: Pack
+        id: pack
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          [ "$(node -p "require('./package.json').name")" = "$PACKAGE_NAME" ] \
+            || { echo "::error::package.json is not ${PACKAGE_NAME}"; exit 1; }
+          [ "$(node -p "require('./package.json').version")" = "${TAG#v}" ] \
+            || { echo "::error::package.json's version is not ${TAG#v}"; exit 1; }
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          file="$(npm pack --ignore-scripts --json --pack-destination "$out" | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0, "utf8"))[0].filename)')"
+          # Moved under the workspace, a path the job container and the actions below both see.
+          dest="$GITHUB_WORKSPACE/.publish-dist"
+          mkdir -p "$dest"
+          mv "$out/$file" "$dest/$ASSET"
+          echo "sha256=$(sha256sum "$dest/$ASSET" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: .publish-dist/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-24.04
+    container:
+      # Node 24.23.0 (bundles npm 11.21.3) on Debian bookworm, with git and ca-certificates;
+      # pinned by the multi-arch index digest, so no toolchain is downloaded at build time.
+      image: node:24.23.0-bookworm@sha256:cc20f01f0ea153efb1ec65804424f45637920784bba93874171d228c386fcb5f # node:24.23.0-bookworm
+    defaults:
+      run:
+        shell: bash # a container job defaults to sh; the scripts below use bash
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # trusted publishing: the OIDC token npm exchanges for a short-lived upload credential
+    steps:
+      - name: Check the toolchain
+        run: |
+          test "$(node --version)" = "v${NODE_VERSION}"
+          test "$(npm --version)" = "$NPM_VERSION"
+
+      - name: Download the tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: .publish-dist
+
+      # The file published is the file the build job packed.
+      - name: Check the tarball against the build job's sha256
+        env:
+          WANT_SHA256: ${{ needs.build.outputs.sha256 }}
+        working-directory: .publish-dist
+        run: |
+          [[ "$WANT_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the build job gave no sha256"; exit 1; }
+          echo "${WANT_SHA256}  ${ASSET}" | sha256sum --strict -c -
+          test "$(find . -type f | wc -l)" -eq 1
 
       - name: Skip a version npm already has
         id: registry
         env:
-          TAG: ${{ steps.tag.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
         # Skip only when npm returns this version; publish only on E404 (no such package or
         # version); any other answer (network, auth, registry error) fails the run.
         run: |
           version="${TAG#v}"
           rc=0
           out="$(npm view "${PACKAGE_NAME}@${version}" version --json 2>/dev/null)" || rc=$?
-          got="$(jq -r 'if type == "string" then . else empty end' <<<"$out" 2>/dev/null)" || got=""
+          got="$(node -e 'try { const v = JSON.parse(require("fs").readFileSync(0, "utf8")); if (typeof v === "string") process.stdout.write(v); } catch {}' <<<"$out")" || got=""
           if [ "$rc" -eq 0 ] && [ "$got" = "$version" ]; then
             echo "::notice::${PACKAGE_NAME}@${version} is already on npm; nothing to publish"
             echo "published=true" >> "$GITHUB_OUTPUT"
-          elif [ "$rc" -ne 0 ] && [ "$(jq -r '.error.code? // empty' <<<"$out" 2>/dev/null)" = E404 ]; then
+          elif [ "$rc" -ne 0 ] && [ "$(node -e 'try { const v = JSON.parse(require("fs").readFileSync(0, "utf8")); process.stdout.write(String((v.error && v.error.code) || "")); } catch {}' <<<"$out")" = E404 ]; then
             echo "published=false" >> "$GITHUB_OUTPUT"
           else
             echo "::error::npm view ${PACKAGE_NAME}@${version} gave neither the version nor E404 (exit ${rc})"
@@ -138,21 +185,23 @@ jobs:
           fi
 
       # The tarball read by the code that publishes it: a dry run with the pinned npm names the
-      # package and version it would publish, which must be the pair verify-release.sh approved
-      # (the package name and the tag's version). Nothing is uploaded and no stored token is used;
+      # package and version it would publish, which must be the package and the tag's version the
+      # build job checked. Nothing is uploaded and no stored token is used;
       # the two ACTIONS_ID_TOKEN_REQUEST_* variables are unset for the npm command (the runner
       # re-injects them after a step's env:, so only `env -u` works) so the dry run does not
       # exchange the job's OIDC token for a publish credential. npm 11 keys the JSON by name.
       - name: Check what npm would publish
         if: steps.registry.outputs.published != 'true'
-        working-directory: ${{ runner.temp }}/release
+        working-directory: .publish-dist
         env:
-          TAG: ${{ steps.tag.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           want="${TAG#v}"
           out="$(env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN npm publish "./${ASSET}" --dry-run --json)"
-          got_name="$(jq -r 'if type == "object" and length == 1 then first(.[]).name // empty else empty end' <<<"$out")"
-          got_version="$(jq -r 'if type == "object" and length == 1 then first(.[]).version // empty else empty end' <<<"$out")"
+          # npm 11 keys the JSON by name: exactly one entry, whose name and version are read.
+          field() { node -e 'try { const v = JSON.parse(require("fs").readFileSync(0, "utf8")); const k = Object.keys(v); if (v && typeof v === "object" && !Array.isArray(v) && k.length === 1) process.stdout.write(String(v[k[0]][process.argv[1]] || "")); } catch {}' "$1" <<<"$out"; }
+          got_name="$(field name)"
+          got_version="$(field version)"
           if [ "$got_name" != "$PACKAGE_NAME" ] || [ "$got_version" != "$want" ]; then
             echo "::error::npm would publish ${got_name}@${got_version}, not ${PACKAGE_NAME}@${want}"
             exit 1
@@ -160,5 +209,5 @@ jobs:
 
       - name: Publish to npm
         if: steps.registry.outputs.published != 'true'
-        working-directory: ${{ runner.temp }}/release
+        working-directory: .publish-dist
         run: npm publish "./${ASSET}" --provenance --access public

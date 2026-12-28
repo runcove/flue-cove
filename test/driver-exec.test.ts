@@ -377,6 +377,102 @@ describe("exec: timeout", () => {
     await eventually("the backgrounded child killed with its group", () => dead(child));
   });
 
+  it("takes Cove's exit 124 with timedOut as a timeout: the note, and the group's kill", async () => {
+    let call = 0;
+    const { client, calls } = scriptedClient(() =>
+      call++ === 0
+        ? [
+            { kind: "stdout", data: "before\n" },
+            { kind: "exit", code: 124, timedOut: true },
+          ]
+        : [{ kind: "exit", code: 0, timedOut: false }],
+    );
+    const res = await new CoveSandboxDriver(client, "vm").exec("x", { timeoutMs: 1500 });
+    assert.equal(res.exitCode, 124);
+    assert.equal(res.stdout, "before\n");
+    assert.match(res.stderr, /timed out after 2s/);
+    assert.equal(calls.length, 2, "the second call kills the command's process group");
+  });
+
+  it("kills the group at the deadline, not only once Cove answers", async () => {
+    // Like Cove while a background command holds the output open: no answer
+    // before the group is gone.
+    let gone!: () => void;
+    const groupGone = new Promise<void>((resolve) => {
+      gone = resolve;
+    });
+    const { client, calls } = scriptedClient(async function* ({ command }) {
+      if (command.includes(KILL_GROUP)) gone();
+      else yield { kind: "stderr", data: `${command[5]} started\n` };
+      await groupGone;
+      yield { kind: "exit", code: 9, timedOut: false };
+    });
+    const res = await new CoveSandboxDriver(client, "vm").exec("x", { timeoutMs: 500 });
+    assert.equal(res.exitCode, 124);
+    assert.match(res.stderr, /timed out after 1s/);
+    assert.equal(calls.length, 2, "one command and one kill, not a second kill");
+  });
+
+  it("kills nothing when the command ends in time", async () => {
+    const { client, calls } = scriptedClient(() => [{ kind: "exit", code: 0, timedOut: false }]);
+    await new CoveSandboxDriver(client, "vm").exec("x", { timeoutMs: 1 });
+    await sleep(1500);
+    assert.equal(calls.length, 1);
+  });
+
+  it("counts from the command's start, not from the request, which can take long to get there", async () => {
+    const { client, calls } = scriptedClient(async function* ({ command }) {
+      await sleep(1600);
+      yield { kind: "stderr", data: `${command[5]} started\n` };
+      await sleep(500);
+      yield { kind: "exit", code: 0, timedOut: false };
+    });
+    const res = await new CoveSandboxDriver(client, "vm").exec("x", { timeoutMs: 1000 });
+    assert.deepEqual(res, { stdout: "", stderr: "", exitCode: 0 });
+    assert.equal(calls.length, 1, "nothing was killed");
+  });
+
+  it("takes only its own start line out of stderr, wherever the chunks end", async () => {
+    const seen: string[] = [];
+    const { client } = scriptedClient(async function* ({ command }) {
+      const start = `${command[5]} started\n`;
+      yield { kind: "stderr", data: `warning: locale\n${start.slice(0, 9)}` };
+      yield { kind: "stderr", data: `${start.slice(9)}one\n` };
+      yield { kind: "stderr", data: "two started\n" };
+      yield { kind: "exit", code: 0, timedOut: false };
+    });
+    const onOutput = (chunk: string) => void seen.push(chunk);
+    const driver = new CoveSandboxDriver(client, "vm", { onOutput });
+    const res = await driver.exec("x", { timeoutMs: 1000 });
+    assert.equal(res.stderr, "warning: locale\none\ntwo started\n");
+    assert.equal(seen.join(""), res.stderr);
+  });
+
+  it("keeps the stderr of a command that never began", async () => {
+    const { client } = scriptedClient(() => [
+      { kind: "stderr", data: "sh: not found\n" },
+      { kind: "exit", code: 127, timedOut: false },
+    ]);
+    const res = await new CoveSandboxDriver(client, "vm").exec("x", { timeoutMs: 1000 });
+    assert.deepEqual(res, { stdout: "", stderr: "sh: not found\n", exitCode: 127 });
+  });
+
+  it("gives the command no arguments and no trace of the start line", async () => {
+    const { client } = localShellClient();
+    const driver = new CoveSandboxDriver(client, "vm");
+    const res = await driver.exec('echo "$#"; set | grep -c "^__flue_cove_say"', {
+      timeoutMs: 20_000,
+    });
+    assert.deepEqual([res.stdout, res.stderr], ["0\n0\n", ""]);
+  });
+
+  it("leaves a command's own exit 124 as it is", async () => {
+    const { client, calls } = scriptedClient(() => [{ kind: "exit", code: 124, timedOut: false }]);
+    const res = await new CoveSandboxDriver(client, "vm").exec("x", { timeoutMs: 1500 });
+    assert.deepEqual(res, { stdout: "", stderr: "", exitCode: 124 });
+    assert.equal(calls.length, 1);
+  });
+
   it("does not treat an unrelated error as a timeout when no deadline was set", async () => {
     const { client } = scriptedClient(() => [
       { kind: "error", error: "guest agent error: command timed out after 30s" },

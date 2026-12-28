@@ -1,6 +1,6 @@
 {
   "name": "@runcove/flue",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -36,7 +36,7 @@
     "@flue/runtime": "^2.2.2"
   },
   "dependencies": {
-    "@runcove/sdk": ">=0.5.0 <0.7.0"
+    "@runcove/sdk": ">=0.5.0 <0.8.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.14",

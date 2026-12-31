@@ -319,6 +319,21 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
       else await rl(() => vms.wake(vm.name));
     } catch (err) {
       if (!isStatus(err, 409, "invalid_state_transition")) throw err;
+      // Cove still stores the disk of a VM that was stopped or hibernated a moment ago. That ends by
+      // itself, so it is no round. The code is the same as below, but the text always ends so, also
+      // when another host of the cluster refuses. When more follows, somebody has to do something.
+      if (how !== "resume" && (err as Error).message.endsWith("sync pending to remote storage")) {
+        let settled: { state: VmState };
+        try {
+          await new Promise((r) => setTimeout(r, Math.min(2000, left())));
+          settled = await waitFor(vm.name, SETTLED, left);
+          left();
+        } catch (late) {
+          throw isStatus(late, 404) ? late : err; // the time is up: Cove's reason says more
+        }
+        if (settled.state === "running") return true;
+        return reviveOnce({ ...vm, state: settled.state }, left, round);
+      }
       // Someone else moved the VM first (another process reviving it, or
       // hibernating it). Give that transition a moment (Cove has no
       // "starting" state, so a VM being started can still read "stopped"),
@@ -326,6 +341,10 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
       await new Promise((r) => setTimeout(r, Math.min(250 * (round + 1), left())));
       const settled = await waitFor(vm.name, SETTLED, left);
       if (settled.state === "running") return true;
+      // Still as it was, and tried before: Cove will not do it, and its error says why. A start gets
+      // all the rounds, because a VM that someone else is starting also reads "stopped".
+      const last = { wake: 1, start: MAX_REVIVE_ROUNDS, resume: Infinity }[how];
+      if (settled.state === vm.state && round >= last) throw err;
       return reviveOnce({ ...vm, state: settled.state }, left, round + 1);
     }
     await waitRunning(vm.name, left);

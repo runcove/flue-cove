@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   ConflictError,
@@ -364,19 +364,153 @@ describe("coveVms: tags and races", () => {
     assert.equal(fake.creates.length, 0);
   });
 
-  it("gives up reviving after a bounded number of 409s", async () => {
+  it("gives up on a VM that keeps changing state, after a bounded number of 409s", async () => {
     const fake = fakeCove();
     fake.vms.set("old", { name: "old", state: "stopped", tags: { "flue-id": "b" } });
+    let tries = 0;
+    const refuse = (next: "stopped" | "paused") => async (name: string) => {
+      tries++;
+      const vm = fake.vms.get(name);
+      if (vm) vm.state = next;
+      throw new ConflictError(409, "invalid state transition", "invalid_state_transition");
+    };
+    fake.client.vms.start = refuse("paused");
+    fake.client.vms.resume = refuse("stopped");
+    await assert.rejects(
+      coveVms({ client: fake.client, files: noFiles, reuse: true }).createSandbox({ id: "b" }),
+      /could not revive .*still changing state/,
+    );
+    assert.ok(tries > 1 && tries <= 4, `tries=${tries}`);
+  });
+
+  it("a VM that Cove will not wake is told soon, in Cove's words, and none is made", async () => {
+    const fake = fakeCove();
+    fake.vms.set("old", { name: "old", state: "hibernated", tags: { "flue-id": "over" } });
+    const why = "the VM's maximum lifetime is over. To keep it, first run `cove expiry old set`";
+    let wakes = 0;
+    fake.client.vms.wake = async () => {
+      wakes++;
+      throw new ConflictError(409, why, "invalid_state_transition");
+    };
+    await assert.rejects(
+      coveVms({ client: fake.client, files: noFiles }).createSandbox({ id: "over" }),
+      (err: Error) => err instanceof ConflictError && err.message.includes(why),
+    );
+    assert.equal(wakes, 2);
+    assert.equal(fake.creates.length, 0);
+    assert.equal(fake.vms.get("old")?.state, "hibernated");
+  });
+
+  it("a stopped VM that Cove will not start is told in Cove's words, and none is made", async () => {
+    const fake = fakeCove();
+    fake.vms.set("old", { name: "old", state: "stopped", tags: { "flue-id": "off" } });
+    const why = "this VM can't start: its disk is being moved";
     let starts = 0;
     fake.client.vms.start = async () => {
       starts++;
-      throw new ConflictError(409, "invalid state transition", "invalid_state_transition");
+      throw new ConflictError(409, why, "invalid_state_transition");
     };
     await assert.rejects(
-      coveVms({ client: fake.client, files: noFiles, reuse: true }).createSandbox({ id: "b" }),
-      /revive/,
+      coveVms({ client: fake.client, files: noFiles }).createSandbox({ id: "off" }),
+      (err: Error) => err instanceof ConflictError && err.message.includes(why),
     );
     assert.ok(starts > 1 && starts <= 4, `starts=${starts}`);
+    assert.equal(fake.creates.length, 0);
+    assert.equal(fake.vms.get("old")?.state, "stopped");
+  });
+
+  /** The mocked seconds until `work` ends. */
+  async function seconds(t: TestContext, work: () => Promise<unknown>): Promise<number> {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    let passed = 0;
+    let ended = false;
+    const done = work().finally(() => {
+      ended = true;
+    });
+    done.catch(() => {});
+    for (;;) {
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      if (ended) break;
+      t.mock.timers.tick(250);
+      passed += 0.25;
+    }
+    await done;
+    return passed;
+  }
+
+  for (const [state, call] of [
+    ["stopped", "start"],
+    ["hibernated", "wake"],
+  ] as const) {
+    const pending = () =>
+      new ConflictError(
+        409,
+        "conflict: VM old: sync pending to remote storage",
+        "invalid_state_transition",
+      );
+
+    it(`a ${state} VM whose disk Cove still stores is waited for, and then used`, async (t) => {
+      const fake = fakeCove();
+      fake.vms.set("old", { name: "old", state, tags: { "flue-id": "s3" } });
+      let calls = 0;
+      fake.client.vms[call] = async (name: string) => {
+        if (++calls <= 5) throw pending();
+        const vm = fake.vms.get(name);
+        if (vm) vm.state = "running";
+      };
+      const factory = coveVms({ client: fake.client, files: noFiles });
+      assert.equal(await seconds(t, () => factory.createSandbox({ id: "s3" })), 10);
+      assert.equal(calls, 6);
+      assert.equal(fake.creates.length, 0);
+    });
+
+    it(`a ${state} VM whose disk waits for a missing image is told soon`, async (t) => {
+      const fake = fakeCove();
+      fake.vms.set("old", { name: "old", state, tags: { "flue-id": "s3" } });
+      let calls = 0;
+      fake.client.vms[call] = async () => {
+        calls++;
+        const { message } = pending();
+        const why = `${message}: the image it was made from (img) cannot be found or used here now`;
+        throw new ConflictError(409, why, "invalid_state_transition");
+      };
+      const factory = coveVms({ client: fake.client, files: noFiles });
+      await assert.rejects(
+        seconds(t, () => factory.createSandbox({ id: "s3" })),
+        /cannot be found or used here/,
+      );
+      assert.equal(calls, call === "wake" ? 2 : 4);
+    });
+
+    it(`a ${state} VM whose disk Cove does not get stored ends in Cove's words`, async (t) => {
+      const fake = fakeCove();
+      fake.vms.set("old", { name: "old", state, tags: { "flue-id": "s3" } });
+      fake.client.vms[call] = async () => {
+        throw pending();
+      };
+      const factory = coveVms({ client: fake.client, files: noFiles });
+      await assert.rejects(
+        seconds(t, () => factory.createSandbox({ id: "s3" })),
+        /VM old: sync pending/,
+      );
+      assert.equal(fake.creates.length, 0);
+    });
+  }
+
+  it("a VM that something else wakes at the same moment is used", async () => {
+    for (const lastRefusal of [1, 2]) {
+      const fake = fakeCove();
+      fake.vms.set("old", { name: "old", state: "hibernated", tags: { "flue-id": "race" } });
+      let wakes = 0;
+      fake.client.vms.wake = async (name) => {
+        const vm = fake.vms.get(name);
+        if (++wakes === lastRefusal && vm) vm.state = "running";
+        throw new ConflictError(409, "invalid state transition", "invalid_state_transition");
+      };
+      await coveVms({ client: fake.client, files: noFiles }).createSandbox({ id: "race" });
+      assert.equal(wakes, lastRefusal);
+      assert.equal(fake.creates.length, 0);
+    }
   });
 
   it("readyTimeoutMs is one overall budget, not one per wait", async () => {

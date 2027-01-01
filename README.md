@@ -20,6 +20,63 @@ conversation, reached over the Cove API with the Cove TypeScript SDK
 It implements Flue's [Sandbox Adapter API](https://flueframework.com/docs/reference/sandbox-api/)
 (`@flue/runtime` 2.2.x) and imports only public `@flue/runtime` exports.
 
+## Try it
+
+This makes a VM, runs a command in it through Flue's sandbox interface and deletes it. It needs no model. You need
+Node.js 22.19 or newer, and two things from a Cove server:
+
+- **The address of its API.** It is not the address of the web app. Ask whoever runs the server.
+- **A key.** One made with Cove's defaults has all the permissions this needs. With the `cove` command signed in to that
+  server, this puts one that lasts 90 days in a file that only you can read:
+
+  ```sh
+  cove login --reauth
+  (umask 077; cove --no-json key create --label my-agent --quiet > "$HOME/.cove-agent-key")
+  ```
+
+  The first line asks you to confirm in the browser. Without it, Cove may ask in the middle of the second, and its question
+  would end up in the file.
+
+**1. Install,** in a new folder:
+
+```sh
+npm install @runcove/flue @flue/runtime@2.2.2
+```
+
+**2. Save this** there as `try.mjs`:
+
+```js
+import { coveVms } from "@runcove/flue";
+
+const vms = coveVms({ cpus: 2, expiry: { maxLifetimeSecs: 3600 } });
+try {
+  const sandbox = await vms.createSandbox({ id: "try-it" });
+  const { stdout } = await sandbox.exec("echo 'Total: 42' > report.txt; ls; cat report.txt");
+  console.log(stdout);
+} finally {
+  await vms.release("try-it");
+}
+```
+
+**3. Run it:**
+
+```sh
+export COVE_API_URL="https://<cove-host>"
+export COVE_API_KEY_FILE="$HOME/.cove-agent-key"
+node try.mjs
+```
+
+```text
+report.txt
+Total: 42
+```
+
+Making the VM can take a minute or more. If your server's certificate comes from a private authority, also point
+`NODE_EXTRA_CA_CERTS` at that authority's certificate: Node.js does not use the ones in the macOS keychain. A server newer
+than the Cove SDK also causes a `CoveApiVersionWarning`, which is harmless.
+
+To give an agent such a VM, go on with the [quick example](#quick-example), and see `examples/repo-agent` for a whole project.
+
 ## Install
 
 Install `@runcove/flue` from npm, next to `@flue/runtime` (a peer
@@ -34,7 +91,7 @@ To run an unreleased change, install it from a clone or from a packed tarball:
 
 ```sh
 # from a clone
-git clone <this repository> flue-cove
+git clone https://github.com/runcove/flue-cove
 cd flue-cove && npm ci && npm run build
 cd ../my-flue-app && npm install --install-links ../flue-cove @flue/runtime@2.2.2
 

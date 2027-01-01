@@ -16,6 +16,27 @@ import { apiErrorStatus } from "./errors.ts";
 import { type CoveFiles, filesFor } from "./files.ts";
 import { withRateLimitRetry } from "./retry.ts";
 
+/** How long the clean-up after a failed create may take. */
+const CLEAN_UP_MS = 60_000;
+
+/**
+ * Run `work`, which may be several requests in a row, and give it up after `ms`. A client may have
+ * no limit of its own (`fromEnv()` sets none), and would wait for good for a server that is silent.
+ */
+async function within<T>(
+  ms: number,
+  work: (limit: { timeoutMs: number; signal: AbortSignal }) => Promise<T>,
+): Promise<T> {
+  const stop = new AbortController();
+  const why = new Error(`Cove did not answer within ${ms} ms`);
+  const timer = setTimeout(() => stop.abort(why), ms);
+  try {
+    return await work({ timeoutMs: ms, signal: stop.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The part of `CoveClient` the provisioning factory uses. */
 export interface CoveProvisioningClient {
   vms: Pick<
@@ -233,10 +254,11 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
   const tagFilter = (id: string): string[] =>
     Object.entries(tagsFor(id)).map(([k, v]) => `${k}=${v}`);
 
-  async function findTagged(id: string): Promise<VmSummary[]> {
-    return rl(async () => {
+  /** The VMs with the id's tags. `left` is for all the pages of the list together. */
+  async function findTagged(id: string, left: () => number): Promise<VmSummary[]> {
+    return inTime(left, async (limit) => {
       const found: VmSummary[] = [];
-      for await (const vm of getClient().vms.iter({ tag: tagFilter(id) })) {
+      for await (const vm of getClient().vms.iter({ tag: tagFilter(id) }, limit)) {
         // Defensive: the server drops a malformed filter rather than failing,
         // so check the tags it returns (when it returns them).
         const tags = vm.tags;
@@ -244,6 +266,16 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
       }
       return found;
     });
+  }
+
+  /** `work` with what is `left`, repeated after a 429. A limit that ran out is `left`'s own error. */
+  async function inTime<T>(left: () => number, work: Parameters<typeof within<T>>[1]): Promise<T> {
+    try {
+      return await rl(() => within(left(), work));
+    } catch (err) {
+      if (apiErrorStatus(err) === undefined) left();
+      throw err;
+    }
   }
 
   /**
@@ -267,7 +299,10 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
   async function waitFor(name: string, states: VmState[], left: () => number) {
     const vms = getClient().vms;
     try {
-      return await rl(() => vms.waitForState(name, states, { timeoutMs: left() }));
+      // The signal is for the last look: it starts within the limit and may get no answer.
+      return await rl(() =>
+        within(left(), (limit) => vms.waitForState(name, states, limit, { timeoutMs: left() })),
+      );
     } catch (err) {
       if (isStatus(err, 404)) throw err;
       left(); // turn a budget overrun into the readiness error
@@ -314,9 +349,9 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
       return reviveOnce({ ...vm, state: settled.state }, left, round + 1);
     }
     try {
-      if (how === "start") await rl(() => vms.start(vm.name));
-      else if (how === "resume") await rl(() => vms.resume(vm.name));
-      else await rl(() => vms.wake(vm.name));
+      if (how === "start") await rl(() => vms.start(vm.name, { timeoutMs: left() }));
+      else if (how === "resume") await rl(() => vms.resume(vm.name, { timeoutMs: left() }));
+      else await rl(() => vms.wake(vm.name, {}, { timeoutMs: left() }));
     } catch (err) {
       if (!isStatus(err, 409, "invalid_state_transition")) throw err;
       // Cove still stores the disk of a VM that was stopped or hibernated a moment ago. That ends by
@@ -356,34 +391,42 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
     const vms = getClient().vms;
     const left = budget(id);
     if (options.reuse !== false) {
-      const candidates = (await findTagged(id))
+      const candidates = (await findTagged(id, left))
         .filter((vm) => REVIVE[vm.state] !== undefined)
         .sort((a, b) => rank(a.state) - rank(b.state));
       for (const vm of candidates) {
         if (await revive(vm, left)) return vm.name;
       }
     }
-    const { name } = await retryReservedName(() =>
-      vms.create({
-        ...(options.image !== undefined ? { image: options.image } : {}),
-        ...(options.cpus !== undefined ? { cpus: options.cpus } : {}),
-        ...(options.memoryMb !== undefined ? { memory_mb: options.memoryMb } : {}),
-        ...(options.diskSizeGb !== undefined ? { disk_size_gb: options.diskSizeGb } : {}),
-        ...(options.team !== undefined ? { team: options.team } : {}),
-        initial_tags: tagsFor(id),
-        ...(options.expiry
-          ? { ttl_policy: { max_lifetime_secs: options.expiry.maxLifetimeSecs } }
-          : {}),
-        ...(options.initialSecrets ? { initial_secrets: options.initialSecrets } : {}),
-      }),
-    );
+    // When the limit runs out here, the VM may be made all the same, and its name is not known. It
+    // carries its tags from the start, so the next call finds it, and so does `release`.
+    const create = (limit: { timeoutMs: number }) =>
+      vms.create(
+        {
+          ...(options.image !== undefined ? { image: options.image } : {}),
+          ...(options.cpus !== undefined ? { cpus: options.cpus } : {}),
+          ...(options.memoryMb !== undefined ? { memory_mb: options.memoryMb } : {}),
+          ...(options.diskSizeGb !== undefined ? { disk_size_gb: options.diskSizeGb } : {}),
+          ...(options.team !== undefined ? { team: options.team } : {}),
+          initial_tags: tagsFor(id),
+          ...(options.expiry
+            ? { ttl_policy: { max_lifetime_secs: options.expiry.maxLifetimeSecs } }
+            : {}),
+          ...(options.initialSecrets ? { initial_secrets: options.initialSecrets } : {}),
+        },
+        limit,
+      );
+    const { name } = await retryReservedName(() => create({ timeoutMs: left() })).catch((err) => {
+      if (apiErrorStatus(err) === undefined) left();
+      throw err;
+    });
     try {
       const vm = await waitFor(name, ["running", "failed"], left);
       if (vm.state === "failed") throw new Error(`Cove VM ${name} failed to start`);
-      await ensureTags(name, tagsFor(id));
+      await ensureTags(name, tagsFor(id), left);
     } catch (err) {
       // We created it; don't leave a broken VM behind.
-      await deleteAndWait(name).catch(() => undefined);
+      await deleteAndWait(name, Math.min(deleteTimeoutMs, CLEAN_UP_MS)).catch(() => undefined);
       throw err;
     }
     return name;
@@ -398,7 +441,11 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
    * and set any that are missing (needs `tags:write`): against a current
    * server this finds nothing to do.
    */
-  async function ensureTags(name: string, wanted: Record<string, string>): Promise<void> {
+  async function ensureTags(
+    name: string,
+    wanted: Record<string, string>,
+    left: () => number,
+  ): Promise<void> {
     const c = getClient();
     const missing = (have: Record<string, string>) =>
       Object.entries(wanted).some(([k, v]) => have[k] !== v);
@@ -406,15 +453,16 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
     // finished, after the VM already reported running (about 0.1-0.2 s later
     // on a dev server). Give it the grace period before stepping in.
     const deadline = Date.now() + tagGraceMs;
-    let have = (await rl(() => c.vms.get(name))).tags ?? {};
+    const look = async () => (await rl(() => c.vms.get(name, { timeoutMs: left() }))).tags ?? {};
+    let have = await look();
     while (missing(have) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, Math.min(250, Math.max(0, deadline - Date.now()))));
-      have = (await rl(() => c.vms.get(name))).tags ?? {};
+      have = await look();
     }
     for (const [key, value] of Object.entries(wanted)) {
       if (have[key] === value) continue;
       try {
-        await rl(() => c.tags.set(name, key, value));
+        await rl(() => c.tags.set(name, key, value, { timeoutMs: left() }));
       } catch (err) {
         const why = err instanceof Error ? err.message : String(err);
         throw new Error(`Cove VM ${name} is missing its ${key} tag and setting it failed: ${why}`);
@@ -441,25 +489,26 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
     return pending;
   }
 
-  async function deleteAndWait(name: string): Promise<void> {
+  async function deleteAndWait(name: string, limitMs = deleteTimeoutMs): Promise<void> {
     const vms = getClient().vms;
+    const deadline = Date.now() + limitMs;
+    const limit = () => ({ timeoutMs: Math.max(1000, deadline - Date.now()) });
     try {
-      await rl(() => vms.delete(name));
+      await rl(() => vms.delete(name, limit()));
     } catch (err) {
       if (isStatus(err, 404)) return;
       throw err;
     }
-    const deadline = Date.now() + deleteTimeoutMs;
     for (;;) {
       try {
-        const vm = await rl(() => vms.get(name));
+        const vm = await rl(() => vms.get(name, limit()));
         if (vm.state === "deleted") return;
       } catch (err) {
         if (isStatus(err, 404)) return;
         throw err;
       }
       if (Date.now() > deadline) {
-        throw new Error(`Cove VM ${name} was still present ${deleteTimeoutMs} ms after delete`);
+        throw new Error(`Cove VM ${name} was still present ${limitMs} ms after delete`);
       }
       await new Promise((r) => setTimeout(r, 1000));
     }
@@ -469,10 +518,11 @@ export function coveVms(options: CoveVmsOptions = {}): CoveVmsFactory {
     await inflight.get(id)?.catch(() => undefined);
     // The VM this factory resolved, plus any other VM carrying the id's tags
     // (another process, or an earlier run, may have created one).
-    const names = new Set((await findTagged(id)).map((vm) => vm.name));
+    const found = await findTagged(id, () => deleteTimeoutMs);
+    const names = new Set(found.map((vm) => vm.name));
     const known = resolved.get(id);
     if (known) names.add(known);
-    await Promise.all([...names].map(deleteAndWait));
+    await Promise.all([...names].map((name) => deleteAndWait(name)));
     resolved.delete(id);
     started.delete(id);
   }

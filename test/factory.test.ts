@@ -4,6 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   ConflictError,
   CoveAPIError,
+  CoveClient,
   CoveConnectionError,
   CoveError,
   type CreateVmRequest,
@@ -431,12 +432,121 @@ describe("coveVms: tags and races", () => {
     for (;;) {
       for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
       if (ended) break;
+      assert.ok(passed < 1000, "it goes on for good");
       t.mock.timers.tick(250);
       passed += 0.25;
     }
     await done;
     return passed;
   }
+
+  for (const [state, call] of [
+    ["stopped", "start"],
+    ["paused", "resume"],
+    ["hibernated", "wake"],
+    ["stopping", "get"],
+  ] as const) {
+    it(`a server that never answers the ${call} of a VM is given up at the limit`, async (t) => {
+      const hang = async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (/\/api\/vms(\?|$)/.test(url)) {
+          return Response.json({ vms: [{ name: "old", state, tags: { "flue-id": "slow" } }] });
+        }
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      };
+      const client = new CoveClient({ baseUrl: "https://cove.test", token: "k", fetch: hang });
+      const vms = coveVms({ client, files: noFiles });
+      const waited = await seconds(t, () =>
+        assert.rejects(vms.createSandbox({ id: "slow" }), /300000 ms|timed out/),
+      );
+      assert.ok(waited >= 299 && waited <= 301, `waited ${waited} s`);
+    });
+  }
+
+  /** Factory options with a client whose requests get what `answer` says, or silence. */
+  function silentWhen(answer: (method: string, url: URL) => unknown) {
+    const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      const body = answer(init?.method ?? "GET", url);
+      if (body !== undefined) return Response.json(body);
+      return new Promise((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    };
+    const client = new CoveClient({ baseUrl: "https://cove.test", token: "k", fetch });
+    return { client, files: noFiles } as const;
+  }
+  const isList = (method: string, url: URL) => method === "GET" && url.pathname === "/api/vms";
+
+  for (const page of ["first", "second"]) {
+    it(`a list of VMs whose ${page} page never comes is given up at the limit`, async (t) => {
+      const vms = coveVms(
+        silentWhen((method, url) =>
+          page === "second" && isList(method, url) && !url.searchParams.has("cursor")
+            ? { vms: [], next_cursor: "more" }
+            : undefined,
+        ),
+      );
+      const waited = await seconds(t, () =>
+        assert.rejects(vms.createSandbox({ id: "x" }), /was ready within readyTimeoutMs/),
+      );
+      assert.ok(waited >= 299 && waited <= 301, `waited ${waited} s`);
+    });
+  }
+
+  it("a create that is never answered is given up, and the next call finds its VM", async (t) => {
+    const made: CreateVmRequest[] = [];
+    const base = silentWhen((method, url) => {
+      if (isList(method, url)) {
+        return {
+          vms: made.map((vm) => ({ name: "late", state: "running", tags: vm.initial_tags })),
+        };
+      }
+      if (method === "GET") return { name: "late", state: "running" };
+      return undefined;
+    });
+    const { create } = base.client.vms;
+    base.client.vms.create = (req, limit) => {
+      made.push(req); // the server makes the VM, and only its answer is lost
+      return create.call(base.client.vms, req, limit);
+    };
+    const vms = coveVms(base);
+    const waited = await seconds(t, () =>
+      assert.rejects(vms.createSandbox({ id: "x" }), /was ready within readyTimeoutMs/),
+    );
+    assert.ok(waited >= 299 && waited <= 301, `waited ${waited} s`);
+    assert.equal(vms.vmName("x"), undefined);
+    // The first command is not what this is about, and gets no answer here.
+    vms.createSandbox({ id: "x" }).catch(() => {});
+    for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(vms.vmName("x"), "late");
+    assert.equal(made.length, 1);
+  });
+
+  it("a server that falls silent at the last look does not stretch the limit", async (t) => {
+    const vms = coveVms(
+      silentWhen((method, url) => {
+        if (isList(method, url)) return { vms: [] };
+        if (method === "POST") return { name: "new", state: "creating" };
+        return method === "GET" && Date.now() < 295_000
+          ? { name: "new", state: "creating" }
+          : undefined;
+      }),
+    );
+    const waited = await seconds(t, () =>
+      assert.rejects(vms.createSandbox({ id: "x" }), /was ready within readyTimeoutMs/),
+    );
+    // The clean-up of the VM gets a minute more; the server is silent there too.
+    assert.ok(waited >= 359 && waited <= 362, `waited ${waited} s`);
+  });
+
+  it("release gives up a server that is silent", async (t) => {
+    const vms = coveVms(silentWhen(() => undefined));
+    const waited = await seconds(t, () => assert.rejects(vms.release("x"), /did not answer/));
+    assert.ok(waited >= 299 && waited <= 301, `waited ${waited} s`);
+  });
 
   for (const [state, call] of [
     ["stopped", "start"],
